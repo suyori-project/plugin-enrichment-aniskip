@@ -8,7 +8,7 @@ use suyori_contracts::buffa_types::google::protobuf::{Struct, value};
 use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use suyori_contracts::suyori::common::v1::MediaDomain;
+use suyori_contracts::suyori::common::v1::{EpisodeKind, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{
     GetChaptersRequest, GetChaptersResponse, GetPlaybackSegmentsRequest,
     GetPlaybackSegmentsResponse, GetTrickplayRequest, GetTrickplayResponse,
@@ -44,10 +44,16 @@ impl AniSkipPlugin {
     /// Construct a new [`AniSkipPlugin`] from declarative configuration.
     pub fn new(config: AniSkipConfig) -> Self {
         let manifest = build_manifest(&config);
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .build()
-            .map_err(|err| format!("failed to construct HTTP client: {err}"));
+        let http = config
+            .validate()
+            .map_err(|err| err.to_string())
+            .and_then(|_| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(config.request_timeout)
+                    .build()
+                    .map_err(|err| format!("failed to construct HTTP client: {err}"))
+            });
 
         Self {
             inner: Arc::new(AniSkipInner {
@@ -135,9 +141,7 @@ impl PlaybackEnrichmentPluginService for AniSkipPlugin {
         };
 
         // AniSkip only serves Anime entries; degrade gracefully for other domains.
-        if media.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)
-            && media.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_UNSPECIFIED)
-        {
+        if media.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME) {
             return Ok(Response::new(GetPlaybackSegmentsResponse::default()));
         }
 
@@ -148,7 +152,14 @@ impl PlaybackEnrichmentPluginService for AniSkipPlugin {
         let Some(episode) = req.episode.as_option() else {
             return Ok(Response::new(GetPlaybackSegmentsResponse::default()));
         };
-        if episode.episode_number == 0 {
+        // AniSkip v2 has no episode-kind parameter. Special 1 must never
+        // select the timing for regular episode 1.
+        if episode.episode_number == 0
+            || episode.kind != EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR)
+            || (!episode.canonical_media_id.is_empty()
+                && !media.canonical_id.is_empty()
+                && episode.canonical_media_id != media.canonical_id)
+        {
             return Ok(Response::new(GetPlaybackSegmentsResponse::default()));
         }
 

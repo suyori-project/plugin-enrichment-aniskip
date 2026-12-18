@@ -1,16 +1,12 @@
 # Suyori AniSkip Playback Enrichment Plugin
 
-> **Status:** Pre-alpha plugin — paused pending Milestone 1. Verified against loopback mocks only; `mixed-op`/`mixed-ed` query params and Special episode filtering are tracked for post-Milestone 1. See [issue #1](https://github.com/suyori-project/plugin-enrichment-aniskip/issues/1) and the [Suyori Roadmap](https://github.com/orgs/suyori-project/projects/1).
+The plugin looks up intros, outros, and recaps for regular anime episodes using the AniSkip v2 API. It needs a MyAnimeList ID and a positive episode number. Specials, trailers, credits, and other media domains skip the lookup.
 
-Official AniSkip intro, outro, and recap segment enrichment plugin for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
+## Playback behavior
 
-`suyori-plugin-enrichment-aniskip` bridges the AniSkip v2 API to Suyori's `PlaybackEnrichmentPluginService` ConnectRPC contract for the `Anime` media domain.
+Each request includes `op`, `ed`, `recap`, `mixed-op`, and `mixed-ed`. Mixed openings and endings use the same intro and outro controls as regular ones. The plugin returns intervals in chronological order. A missing match returns an empty list. Chapter and trickplay requests also return empty results.
 
-## Capabilities
-
-- **Skip Segments**: Queries `GET /v2/skip-times/{mal_id}/{episode_number}` for `op`, `ed`, and `recap` intervals and translates them to `MEDIA_SEGMENT_KIND_INTRO`, `MEDIA_SEGMENT_KIND_OUTRO`, and `MEDIA_SEGMENT_KIND_RECAP`.
-- **Graceful Degradation**: Returns clean empty segment lists when AniSkip responds with `404 Not Found`, when no MyAnimeList ID is present, or for non-Anime requests.
-- **Explicit Optionality**: Returns clean empty responses for `GetChapters` and `GetTrickplay` without failing playback orchestration.
+`GET /healthz` probes the configured upstream. When a rate limit applies, the plugin reports degraded health and observes the provider's retry window. The provider tests use a [captured response](tests/fixtures/52991-2.json) and a loopback HTTP server. [Issue #1](https://github.com/suyori-project/plugin-enrichment-aniskip/issues/1) tracks integration with the playback stack.
 
 ## Configuration
 
@@ -32,4 +28,5 @@ Official AniSkip intro, outro, and recap segment enrichment plugin for [Suyori](
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo deny check
 ```

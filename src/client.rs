@@ -1,13 +1,11 @@
 //! AniSkip v2 API HTTP client and `MediaSegment` translation.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use reqwest::header::{ACCEPT, HeaderMap, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
-use suyori_contracts::suyori::common::v1::ExternalId;
+use suyori_contracts::suyori::common::v1::{ExternalId, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{MediaSegment, MediaSegmentKind, RateLimitBucket};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -30,6 +28,13 @@ pub struct RateLimitSnapshot {
 }
 
 impl RateLimitSnapshot {
+    fn blocked(&self) -> bool {
+        self.remaining == 0
+            && self
+                .reset_at_unix
+                .is_some_and(|t| t > OffsetDateTime::now_utc().unix_timestamp())
+    }
+
     /// Convert this snapshot into a Protobuf [`RateLimitBucket`].
     pub fn to_proto(&self) -> RateLimitBucket {
         RateLimitBucket {
@@ -64,6 +69,9 @@ pub enum AniSkipError {
 /// Extract a numeric MyAnimeList ID from a slice of [`ExternalId`] entries.
 pub fn extract_mal_id(external_ids: &[ExternalId]) -> Option<u64> {
     external_ids.iter().find_map(|ext| {
+        if ext.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME) {
+            return None;
+        }
         let provider = ext.provider.trim();
         if provider.eq_ignore_ascii_case("mal") || provider.eq_ignore_ascii_case("myanimelist") {
             let parsed = ext.value.trim().parse::<u64>().ok()?;
@@ -81,27 +89,9 @@ pub async fn check_health(
     user_agent: &str,
     rate_limit: &RwLock<Option<RateLimitSnapshot>>,
 ) -> Result<(), AniSkipError> {
-    let url = build_skip_times_url(api_base_url, 1, 1, None)?;
-    let resp = http
-        .get(url)
-        .header(USER_AGENT, user_agent)
-        .header(ACCEPT, "application/json")
-        .send()
+    fetch_skip_segments(http, api_base_url, user_agent, 1, 1, None, rate_limit)
         .await
-        .map_err(|err| AniSkipError::Upstream(format!("health probe failed: {err}")))?;
-
-    record_rate_limit(resp.headers(), rate_limit).await;
-
-    match resp.status() {
-        status if status.is_success() || status == StatusCode::NOT_FOUND => Ok(()),
-        StatusCode::TOO_MANY_REQUESTS => Err(AniSkipError::RateLimited(
-            "AniSkip API returned HTTP 429".into(),
-        )),
-        other => Err(AniSkipError::Upstream(format!(
-            "health probe returned HTTP {}",
-            other.as_u16()
-        ))),
-    }
+        .map(|_| ())
 }
 
 /// Query AniSkip `/v2/skip-times/{mal_id}/{episode_number}` and map intervals to [`MediaSegment`].
@@ -117,7 +107,17 @@ pub async fn fetch_skip_segments(
     rate_limit: &RwLock<Option<RateLimitSnapshot>>,
 ) -> Result<Vec<MediaSegment>, AniSkipError> {
     let url = build_skip_times_url(api_base_url, mal_id, episode_number, duration_seconds)?;
-    let resp = http
+    if rate_limit
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(RateLimitSnapshot::blocked)
+    {
+        return Err(AniSkipError::RateLimited(
+            "waiting for AniSkip quota reset".into(),
+        ));
+    }
+    let mut resp = http
         .get(url)
         .header(USER_AGENT, user_agent)
         .header(ACCEPT, "application/json")
@@ -125,7 +125,7 @@ pub async fn fetch_skip_segments(
         .await
         .map_err(|err| AniSkipError::Upstream(format!("skip-times request failed: {err}")))?;
 
-    record_rate_limit(resp.headers(), rate_limit).await;
+    record_rate_limit(resp.headers(), resp.status(), rate_limit).await;
 
     match resp.status() {
         StatusCode::NOT_FOUND => return Ok(Vec::new()),
@@ -143,7 +143,21 @@ pub async fn fetch_skip_segments(
         _ => {}
     }
 
-    let dto: SkipTimesResponseDto = resp.json().await.map_err(|err| {
+    const RESPONSE_LIMIT: usize = 256 * 1024;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| AniSkipError::Upstream("incomplete AniSkip response".into()))?
+    {
+        if chunk.len() > RESPONSE_LIMIT - body.len() {
+            return Err(AniSkipError::Upstream(
+                "AniSkip response exceeded 256 KiB".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let dto: SkipTimesResponseDto = serde_json::from_slice(&body).map_err(|err| {
         AniSkipError::Upstream(format!("failed to decode AniSkip response JSON: {err}"))
     })?;
 
@@ -200,6 +214,8 @@ fn build_skip_times_url(
         .append_pair("types", "op")
         .append_pair("types", "ed")
         .append_pair("types", "recap")
+        .append_pair("types", "mixed-op")
+        .append_pair("types", "mixed-ed")
         .append_pair("episodeLength", &ep_len_str);
 
     Ok(url)
@@ -225,22 +241,33 @@ fn map_skip_type(skip_type: &str) -> Option<MediaSegmentKind> {
     }
 }
 
-async fn record_rate_limit(headers: &HeaderMap, store: &RwLock<Option<RateLimitSnapshot>>) {
+async fn record_rate_limit(
+    headers: &HeaderMap,
+    status: StatusCode,
+    store: &RwLock<Option<RateLimitSnapshot>>,
+) {
     let limit = first_u32_header(headers, &["x-ratelimit-limit", "ratelimit-limit"]);
     let remaining = first_u32_header(headers, &["x-ratelimit-remaining", "ratelimit-remaining"]);
 
-    let Some(limit) = limit else {
+    let limited = status == StatusCode::TOO_MANY_REQUESTS;
+    if !limited && remaining.is_none() {
         return;
-    };
-
+    }
     let reset_at_unix = first_reset_header(
         headers,
-        &["x-ratelimit-reset", "ratelimit-reset", "retry-after"],
+        &["retry-after", "x-ratelimit-reset", "ratelimit-reset"],
     );
-
-    *store.write().await = Some(RateLimitSnapshot {
-        limit,
-        remaining: remaining.unwrap_or(0),
+    let mut current = store.write().await;
+    // A previous request may complete out of order. Do not shorten an
+    // active cooldown, even if the provider sends a second, shorter one.
+    if current.as_ref().is_some_and(|bucket| {
+        bucket.blocked() && (!limited || bucket.reset_at_unix >= reset_at_unix)
+    }) {
+        return;
+    }
+    *current = Some(RateLimitSnapshot {
+        limit: limit.unwrap_or(0),
+        remaining: if limited { 0 } else { remaining.unwrap_or(0) },
         reset_at_unix,
     });
 }
@@ -258,18 +285,21 @@ fn first_reset_header(headers: &HeaderMap, names: &[&str]) -> Option<i64> {
     names.iter().find_map(|name| {
         let raw = headers.get(*name)?.to_str().ok()?.trim();
         if let Ok(parsed) = raw.parse::<i64>() {
-            if parsed > 1_000_000_000 {
+            if *name != "retry-after" && (1_000_000_001..=253_402_300_799).contains(&parsed) {
                 return Some(parsed);
             }
             if parsed >= 0 {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-                    .unwrap_or(0);
-                return Some(now.saturating_add(parsed));
+                // Round up relative seconds, so callers never retry early.
+                let now = OffsetDateTime::now_utc();
+                return now
+                    .unix_timestamp()
+                    .checked_add(parsed)?
+                    .checked_add(i64::from(parsed > 0 && now.nanosecond() > 0))
+                    .filter(|t| *t <= 253_402_300_799);
             }
         }
         OffsetDateTime::parse(raw, &Rfc3339)
+            .or_else(|_| OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822))
             .ok()
             .map(OffsetDateTime::unix_timestamp)
     })
@@ -277,7 +307,6 @@ fn first_reset_header(headers: &HeaderMap, names: &[&str]) -> Option<i64> {
 
 #[derive(Debug, Deserialize)]
 struct SkipTimesResponseDto {
-    #[serde(default)]
     found: bool,
     #[serde(default)]
     results: Vec<SkipTimeEntryDto>,
@@ -296,4 +325,47 @@ struct SkipIntervalDto {
     start_time: f64,
     #[serde(rename = "endTime")]
     end_time: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_success_cannot_shorten_retry_after_and_expired_limits_recover() {
+        let store = RwLock::new(None);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "60".parse().unwrap());
+        record_rate_limit(&headers, StatusCode::TOO_MANY_REQUESTS, &store).await;
+        let first_reset = store.read().await.as_ref().unwrap().reset_at_unix;
+
+        headers.insert("retry-after", "1".parse().unwrap());
+        record_rate_limit(&headers, StatusCode::TOO_MANY_REQUESTS, &store).await;
+        headers.clear();
+        headers.insert("x-ratelimit-remaining", "16".parse().unwrap());
+        record_rate_limit(&headers, StatusCode::OK, &store).await;
+        {
+            let mut current = store.write().await;
+            let previous = current.as_mut().unwrap();
+            assert_eq!(previous.reset_at_unix, first_reset);
+            assert!(previous.blocked());
+            previous.reset_at_unix = Some(0);
+            assert!(!previous.blocked());
+        }
+        record_rate_limit(&headers, StatusCode::OK, &store).await;
+        assert_eq!(store.read().await.as_ref().unwrap().remaining, 16);
+    }
+
+    #[test]
+    fn retry_after_accepts_http_date() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            first_reset_header(&headers, &["retry-after"]),
+            Some(1_445_412_480)
+        );
+    }
 }

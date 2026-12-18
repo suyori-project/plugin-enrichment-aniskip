@@ -225,7 +225,10 @@ async fn maps_intro_outro_recap_and_handles_404_and_empty_chapters_trickplay() {
         .expect("recorded request");
     assert_eq!(last.0, 5114);
     assert_eq!(last.1, 12);
-    assert_eq!(last.2, "types=op&types=ed&types=recap&episodeLength=1440");
+    assert_eq!(
+        last.2,
+        "types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed&episodeLength=1440"
+    );
 
     // Segments must be sorted chronologically: recap -> intro -> outro.
     assert_eq!(resp.segments.len(), 3);
