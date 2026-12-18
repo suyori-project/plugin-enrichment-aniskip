@@ -1,5 +1,7 @@
 # Suyori AniSkip Playback Enrichment Plugin
 
+> **Status:** Pre-alpha plugin — paused pending Milestone 1. Verified against loopback mocks only; `mixed-op`/`mixed-ed` query params and Special episode filtering are tracked for post-Milestone 1. See [issue #1](https://github.com/suyori-project/plugin-enrichment-aniskip/issues/1) and the [Suyori Roadmap](https://github.com/orgs/suyori-project/projects/1).
+
 Official AniSkip intro, outro, and recap segment enrichment plugin for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
 
 `suyori-plugin-enrichment-aniskip` bridges the AniSkip v2 API to Suyori's `PlaybackEnrichmentPluginService` ConnectRPC contract for the `Anime` media domain.
