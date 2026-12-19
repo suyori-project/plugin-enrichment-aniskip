@@ -128,10 +128,18 @@ impl AniSkipConfig {
     /// Validate that `api_base_url` is a valid HTTP/HTTPS URL with a host and `user_agent` is non-empty.
     pub fn validate(&self) -> Result<Url, AniSkipConfigError> {
         let parsed = validate_http_url(&self.api_base_url, ENV_ANISKIP_API_BASE)?;
-        if self.user_agent.trim().is_empty() {
+        if self.request_timeout.is_zero() {
+            return Err(AniSkipConfigError::InvalidInteger {
+                field: ENV_ANISKIP_TIMEOUT_MS,
+                reason: "must be greater than zero".into(),
+            });
+        }
+        if self.user_agent.trim().is_empty()
+            || reqwest::header::HeaderValue::from_str(&self.user_agent).is_err()
+        {
             return Err(AniSkipConfigError::InvalidValue {
                 field: ENV_ANISKIP_USER_AGENT,
-                reason: "User-Agent must not be empty".into(),
+                reason: "User-Agent must be a valid nonempty HTTP header".into(),
             });
         }
         Ok(parsed)
@@ -164,6 +172,16 @@ pub(crate) fn validate_http_url(raw: &str, field: &'static str) -> Result<Url, A
         return Err(AniSkipConfigError::InvalidUrl {
             field,
             reason: "URL must contain a host".into(),
+        });
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AniSkipConfigError::InvalidUrl {
+            field,
+            reason: "base URL must not include credentials, a query or a fragment".into(),
         });
     }
     Ok(parsed)

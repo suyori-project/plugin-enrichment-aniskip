@@ -4,11 +4,9 @@
 
 use std::env;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
-use suyori_contracts::suyori::plugin::v1::PlaybackEnrichmentPluginServiceExt;
-use suyori_plugin_enrichment_aniskip::{AniSkipConfig, AniSkipPlugin};
-use suyori_plugin_sdk::PluginServer;
+use suyori_plugin_enrichment_aniskip::{AniSkipConfig, build_axum_router};
+use suyori_plugin_sdk::bind_axum;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8081";
@@ -29,15 +27,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|err| format!("invalid SUYORI_LISTEN_ADDR `{raw_addr}`: {err}"))?;
 
     let config = AniSkipConfig::from_env()?;
-    let plugin = AniSkipPlugin::new(config);
-    let shared = Arc::new(plugin.clone());
-
-    PluginServer::with_lifecycle(plugin)
-        .register(|router| PlaybackEnrichmentPluginServiceExt::register(shared, router))
-        .bind(addr)
+    bind_axum(addr, build_axum_router(config))
         .await?
         .serve_until_signal()
         .await?;
-
     Ok(())
 }
