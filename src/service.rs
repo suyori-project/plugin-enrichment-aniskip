@@ -10,9 +10,11 @@ use suyori_contracts::connectrpc::{
 };
 use suyori_contracts::suyori::common::v1::{EpisodeKind, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{
-    GetChaptersRequest, GetChaptersResponse, GetPlaybackSegmentsRequest,
-    GetPlaybackSegmentsResponse, GetTrickplayRequest, GetTrickplayResponse,
-    PlaybackEnrichmentPluginService, PluginCategory, PluginManifest, RateLimitBucket,
+    EnrichmentCapabilities, GetChaptersRequest, GetChaptersResponse,
+    GetEnrichmentCapabilitiesRequest, GetEnrichmentCapabilitiesResponse,
+    GetPlaybackSegmentsRequest, GetPlaybackSegmentsResponse, GetTrickplayRequest,
+    GetTrickplayResponse, MediaSegmentKind, PlaybackEnrichmentPluginService, PluginCategory,
+    PluginManifest, RateLimitBucket,
 };
 use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle};
 use tokio::sync::RwLock;
@@ -129,6 +131,28 @@ impl PluginLifecycle for AniSkipPlugin {
 }
 
 impl PlaybackEnrichmentPluginService for AniSkipPlugin {
+    async fn get_enrichment_capabilities<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, GetEnrichmentCapabilitiesRequest>,
+    ) -> ServiceResult<impl Encodable<GetEnrichmentCapabilitiesResponse> + Send + use<'a>> {
+        Ok(Response::new(GetEnrichmentCapabilitiesResponse {
+            capabilities: MessageField::some(EnrichmentCapabilities {
+                supported_domains: vec![EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)],
+                supported_segment_kinds: vec![
+                    EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_INTRO),
+                    EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_OUTRO),
+                    EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_RECAP),
+                ],
+                supports_segments: true,
+                supports_chapters: false,
+                supports_trickplay: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
     async fn get_playback_segments<'a>(
         &'a self,
         _ctx: RequestContext,
@@ -152,10 +176,13 @@ impl PlaybackEnrichmentPluginService for AniSkipPlugin {
         let Some(episode) = req.episode.as_option() else {
             return Ok(Response::new(GetPlaybackSegmentsResponse::default()));
         };
-        // AniSkip v2 has no episode-kind parameter. Special 1 must never
-        // select the timing for regular episode 1.
-        if episode.episode_number == 0
-            || episode.kind != EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR)
+        // AniSkip v2 has no episode-kind parameter and requires positive 1-based
+        // regular episode numbers. Special 1 and Episode 0 must never select
+        // timings for regular episodes.
+        let Some(episode_number) = episode.episode_number.filter(|&n| n > 0) else {
+            return Ok(Response::new(GetPlaybackSegmentsResponse::default()));
+        };
+        if episode.kind != EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR)
             || (!episode.canonical_media_id.is_empty()
                 && !media.canonical_id.is_empty()
                 && episode.canonical_media_id != media.canonical_id)
@@ -169,7 +196,7 @@ impl PlaybackEnrichmentPluginService for AniSkipPlugin {
             &self.inner.config.api_base_url,
             &self.inner.config.user_agent,
             mal_id,
-            episode.episode_number,
+            episode_number,
             req.duration_seconds,
             &self.inner.rate_limit,
         )

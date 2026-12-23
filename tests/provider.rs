@@ -19,8 +19,8 @@ use suyori_contracts::suyori::common::v1::{
     CanonicalRef, EpisodeKind, EpisodeRef, ExternalId, MediaDomain,
 };
 use suyori_contracts::suyori::plugin::v1::{
-    GetPlaybackSegmentsRequest, GetRateLimitStatusRequest, MediaSegmentKind,
-    PlaybackEnrichmentPluginServiceClient, PluginServiceClient,
+    GetEnrichmentCapabilitiesRequest, GetPlaybackSegmentsRequest, GetRateLimitStatusRequest,
+    MediaSegmentKind, PlaybackEnrichmentPluginServiceClient, PluginServiceClient,
 };
 use suyori_plugin_enrichment_aniskip::{AniSkipConfig, build_axum_router};
 use suyori_plugin_sdk::{bind_axum, build_http_client};
@@ -68,7 +68,7 @@ fn request(number: u32) -> GetPlaybackSegmentsRequest {
         }),
         episode: MessageField::some(EpisodeRef {
             canonical_media_id: "anime-1".into(),
-            episode_number: number,
+            episode_number: Some(number),
             kind: EpisodeKind::EPISODE_KIND_REGULAR.into(),
             ..Default::default()
         }),
@@ -111,8 +111,21 @@ async fn live_tcp_preserves_domain_episode_and_quota_boundaries() {
         ClientConfig::new(uri.clone()),
     );
 
+    let caps = rpc
+        .get_enrichment_capabilities(GetEnrichmentCapabilitiesRequest::default())
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message()
+        .capabilities
+        .into_option()
+        .expect("capabilities");
+    assert!(caps.supports_segments && !caps.supports_chapters && !caps.supports_trickplay);
+
     use EpisodeKind::*;
-    let mut skipped = vec![request(0)];
+    let mut unset_ep = request(2);
+    unset_ep.episode.as_option_mut().unwrap().episode_number = None;
+    let mut skipped = vec![request(0), unset_ep];
     for kind in [
         EPISODE_KIND_UNSPECIFIED,
         EPISODE_KIND_SPECIAL,
