@@ -15,9 +15,9 @@ use suyori_contracts::suyori::common::v1::{
     CanonicalRef, EpisodeKind, EpisodeRef, ExternalId, HealthState, MediaDomain,
 };
 use suyori_contracts::suyori::plugin::v1::{
-    GetChaptersRequest, GetManifestRequest, GetPlaybackSegmentsRequest, GetRateLimitStatusRequest,
-    GetTrickplayRequest, HealthCheckRequest, MediaSegmentKind,
-    PlaybackEnrichmentPluginServiceClient, PluginCategory, PluginServiceClient,
+    GetChaptersRequest, GetEnrichmentCapabilitiesRequest, GetManifestRequest,
+    GetPlaybackSegmentsRequest, GetRateLimitStatusRequest, GetTrickplayRequest, HealthCheckRequest,
+    MediaSegmentKind, PlaybackEnrichmentPluginServiceClient, PluginCategory, PluginServiceClient,
 };
 use suyori_plugin_enrichment_aniskip::{AniSkipConfig, PLUGIN_ID, build_router};
 use suyori_plugin_sdk::conformance::assert_plugin_conformance;
@@ -141,7 +141,7 @@ fn episode_ref(ep_num: u32) -> EpisodeRef {
         canonical_episode_id: format!("01950000-0000-7000-8000-0000000001{ep_num:02}"),
         canonical_media_id: "01950000-0000-7000-8000-000000000100".into(),
         kind: EnumValue::from(EpisodeKind::EPISODE_KIND_REGULAR),
-        episode_number: ep_num,
+        episode_number: Some(ep_num),
         ..Default::default()
     }
 }
@@ -156,7 +156,8 @@ async fn conformance_manifest_and_health() {
         .expect("AniSkip plugin must satisfy base conformance");
 
     let transport = ServiceTransport::new(ConnectRpcService::new(build_router(cfg)));
-    let client = PluginServiceClient::new(transport, make_client_config());
+    let client = PluginServiceClient::new(transport.clone(), make_client_config());
+    let enrich_client = PlaybackEnrichmentPluginServiceClient::new(transport, make_client_config());
 
     let manifest = client
         .get_manifest(GetManifestRequest::default())
@@ -179,6 +180,31 @@ async fn conformance_manifest_and_health() {
         manifest.supported_domains,
         vec![EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)]
     );
+
+    let caps = enrich_client
+        .get_enrichment_capabilities(GetEnrichmentCapabilitiesRequest::default())
+        .await
+        .expect("get_enrichment_capabilities")
+        .into_view()
+        .to_owned_message()
+        .capabilities
+        .into_option()
+        .expect("enrichment capabilities set");
+    assert_eq!(
+        caps.supported_domains,
+        vec![EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)]
+    );
+    assert_eq!(
+        caps.supported_segment_kinds,
+        vec![
+            EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_INTRO),
+            EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_OUTRO),
+            EnumValue::from(MediaSegmentKind::MEDIA_SEGMENT_KIND_RECAP),
+        ]
+    );
+    assert!(caps.supports_segments);
+    assert!(!caps.supports_chapters);
+    assert!(!caps.supports_trickplay);
 
     let health = client
         .health_check(HealthCheckRequest::default())
